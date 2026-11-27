@@ -1,0 +1,240 @@
+name: Build HyperOS 3 Curtana fastboot ZIP
+on:
+  workflow_dispatch:
+    inputs:
+      boot_url:
+        description: 'Optional Nezuko boot.img URL for Curtana'
+        type: string
+      dtbo_url:
+        description: 'Matching DTBO URL (or commit dtbo.img at repository root)'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  port:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: https://cdnorg.d.miui.com/V14.0.4.0.SJWMIXM/curtana_global_images_V14.0.4.0.SJWMIXM_20230516.0000.00_12.0_global_72c4e6fac8.tgz
+      DONOR: https://cdnorg.d.miui.com/OS3.0.307.0.WMCMIXM/fuxi_global-ota_full-OS3.0.307.0.WMCMIXM-user-16.0-9fc6b1672f.zip
+      SF: https://downloads.sourceforge.net/project/origin-oem-ports/portingessential
+      BOOT: ${{ inputs.boot_url }}
+      DTBO: ${{ inputs.dtbo_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y android-sdk-libsparse-utils binutils erofs-utils zip
+          go install github.com/ssut/payload-dumper-go@v1.3.0
+          mkdir -p work/{donor,base,mnt,patch/system/{bin,lib64},patch/system_ext/{apex,etc/init},package/images}
+
+      - name: Assemble porting files and optional kernel
+        working-directory: work
+        run: |
+          fetch() { curl -fL --retry 4 --proto '=https' --proto-redir '=https' "$1" -o "$2"; }
+          for f in bin/init lib64/libfs_mgr.so lib64/libfs_mgr_binder.so; do
+            fetch "$SF/TFSS/a16/$f" "patch/system/$f"
+            LC_ALL=C readelf -h "patch/system/$f" > header.txt
+            grep -Eq 'Machine:[[:space:]]+AArch64' header.txt
+          done
+          for version in 30 31 32 33 34; do
+            name=com.android.vndk.v$version.apex
+            fetch "$SF/apex/$name" "patch/system_ext/apex/$name"
+            unzip -tq "patch/system_ext/apex/$name"
+            unzip -Z1 "patch/system_ext/apex/$name" > entries.txt
+            grep -Fxq apex_payload.img entries.txt
+          done
+          fetch "$SF/init.gsi.rc" patch/system_ext/etc/init/init.gsi.rc
+          grep -Eq '^[[:space:]]*(on|service|import)[[:space:]]+' patch/system_ext/etc/init/init.gsi.rc
+          if [[ -n "$BOOT" ]]; then
+            fetch "$BOOT" package/images/boot.img
+            if [[ -n "$DTBO" ]]; then
+              fetch "$DTBO" package/images/dtbo.img
+            else
+              cp ../dtbo.img package/images/
+            fi
+            [[ "$(head -c8 package/images/boot.img)" == 'ANDROID!' ]]
+            [[ "$(od -An -tx1 -N4 package/images/dtbo.img | tr -d ' \n')" == d7b7ab1e ]]
+          elif [[ -n "$DTBO" ]]; then
+            echo "::error::Supply a matching boot.img when selecting a DTBO."
+            exit 1
+          fi
+
+      - name: Extract Curtana fastboot super image
+        working-directory: work
+        run: |
+          curl -fL --retry 4 "$BASE" -o stock.tgz
+          tar -xOzf stock.tgz --wildcards '*/images/super.img' > stock-super.img
+          test -s stock-super.img
+          rm stock.tgz
+          magic=$(od -An -tx1 -N4 stock-super.img | tr -d '[:space:]')
+          if [[ "$magic" == 3aff26ed ]]; then
+            simg2img stock-super.img super.raw
+            rm stock-super.img
+          else
+            mv stock-super.img super.raw
+          fi
+          git init -q lpunpack
+          git -C lpunpack fetch -q --depth=1 https://github.com/unix3dgforce/lpunpack.git c59b8f3b069c5a8aa438a049fa4a091177172434
+          git -C lpunpack checkout -q --detach FETCH_HEAD
+          python3 lpunpack/lpunpack.py super.raw base
+          rm super.raw
+          for part in system vendor product system_ext odm system_dlkm vendor_dlkm; do
+            if [[ ! -s "base/$part.img" && -s "base/${part}_a.img" ]]; then
+              mv "base/${part}_a.img" "base/$part.img"
+            fi
+          done
+          test -s base/vendor.img
+          test -s base/system.img
+
+      - name: Extract Fuxi donor partitions
+        working-directory: work
+        run: |
+          curl -fL --retry 4 "$DONOR" -o donor.zip
+          unzip -p donor.zip payload.bin > payload.bin
+          rm donor.zip
+          "$(go env GOPATH)/bin/payload-dumper-go" -p system,system_ext,product,mi_ext,vendor -o donor payload.bin
+          rm payload.bin
+          for p in system system_ext product mi_ext vendor; do test -s "donor/$p.img"; done
+
+      - name: Patch and rebuild logical partitions
+        working-directory: work
+        run: |
+          sudo bash -euo pipefail <<'ROOT'
+          mount_image() { mkdir -p "$2"; mount -o loop,ro "$1" "$2"; }
+          cleanup() {
+            for dir in mnt/*; do
+              if mountpoint -q "$dir"; then umount "$dir"; fi
+            done
+          }
+          trap cleanup EXIT
+          for part in system vendor product system_ext odm system_dlkm vendor_dlkm; do
+            if [[ -s "base/$part.img" ]]; then mount_image "base/$part.img" "mnt/base-$part"; fi
+          done
+          mount_image donor/vendor.img mnt/donor-vendor
+          for p in system system_ext product mi_ext vendor; do
+            mkdir tree
+            if [[ "$p" == vendor ]]; then
+              source=mnt/base-vendor
+            else
+              mount_image "donor/$p.img" mnt/current
+              source=mnt/current
+            fi
+            cp -a "$source/." tree/
+            root=tree
+            if [[ "$p" == system && -d tree/system/bin ]]; then root=tree/system; fi
+            if [[ -d "patch/$p" ]]; then
+              while IFS= read -r -d '' file; do
+                rel=${file#patch/"$p"/}
+                dest="$root/$rel"
+                dir=$(dirname "$dest")
+                [[ -d "$dir" && ! -L "$dest" && "$(realpath -m "$dest")" == "$(realpath "$root")/"* ]]
+                if [[ ! -e "$dest" ]]; then
+                  case "$rel" in
+                    apex/*) ref=$(find "$dir" -maxdepth 1 -type f \( -name '*.apex' -o -name '*.capex' \) -print -quit);;
+                    etc/init/*) ref=$(find "$dir" -maxdepth 1 -type f -name '*.rc' -print -quit);;
+                    lib64/*) ref="$dir/libcutils.so";;
+                    *) echo "Missing donor file: $dest"; exit 1;;
+                  esac
+                  test -f "$ref"
+                  cp --attributes-only --preserve=all "$ref" "$dest"
+                fi
+                cat "$file" > "$dest"
+              done < <(find "patch/$p" -type f -print0)
+            fi
+            case "$p" in
+              system|product|system_ext)
+                base="mnt/base-$p"
+                if [[ "$p" == system && -d "$base/system/etc" ]]; then
+                  base="$base/system"
+                elif [[ ! -d "$base" ]]; then
+                  base="mnt/base-system/system/$p"
+                fi
+                if [[ -d "$base/etc/selinux/mapping" ]]; then
+                  mkdir -p "$root/etc/selinux/mapping"
+                  cp -a "$base/etc/selinux/mapping/." "$root/etc/selinux/mapping/"
+                fi;;
+              vendor)
+                rm -rf tree/overlay
+                for f in passwd group; do cp -a --remove-destination "mnt/donor-vendor/etc/$f" "tree/etc/$f"; done;;
+            esac
+            if [[ "$p" == product ]]; then
+              while IFS= read -r -d '' prop; do
+                sed '/dolby/Id' "$prop" > props.tmp
+                cat props.tmp > "$prop"
+              done < <(find tree -type f \( -name build.prop -o -name product_build.prop \) -print0)
+            fi
+            mkfs.erofs -zlz4hc "package/images/$p.img" tree
+            fsck.erofs "package/images/$p.img"
+            rm -rf tree
+            if [[ "$source" == mnt/current ]]; then umount mnt/current; rm "donor/$p.img"; fi
+          done
+          for p in odm system_dlkm vendor_dlkm; do
+            if [[ -s "base/$p.img" ]]; then umount "mnt/base-$p"; mv "base/$p.img" package/images/; fi
+          done
+          ROOT
+
+      - name: Package fastboot installer
+        working-directory: work/package
+        run: |
+          cat > flash.sh <<'FLASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          stop() { echo "$*" >&2; exit 1; }
+          sha256sum -c SHA256SUMS
+          command -v fastboot >/dev/null || stop "Install Android platform-tools."
+          devices=$(fastboot devices)
+          mapfile -t ids < <(awk '$2=="fastboot"{print $1}' <<< "$devices")
+          [[ ${#ids[@]} == 1 ]] || stop "Connect one Curtana in fastboot mode."
+          fb=(fastboot -s "${ids[0]}")
+          getvar() {
+            local reply
+            reply=$("${fb[@]}" getvar "$1" 2>&1) || return 1
+            awk -v key="$1:" '$1==key {gsub(/\r/,"",$2);print $2;exit}' <<< "$reply"
+          }
+          [[ "$(getvar product)" == curtana ]] || stop "Curtana required."
+          if [[ "$(getvar is-userspace || true)" != yes ]]; then "${fb[@]}" reboot fastboot; fi
+          [[ "$(getvar is-userspace)" == yes ]] || stop "fastbootd required."
+          parts=(system system_ext product mi_ext vendor)
+          for p in odm system_dlkm vendor_dlkm boot dtbo; do
+            if [[ -f "images/$p.img" ]]; then parts+=("$p"); fi
+          done
+          for p in "${parts[@]}"; do
+            if [[ "$p" != boot && "$p" != dtbo ]]; then
+              [[ "$(getvar "is-logical:$p")" == yes ]] || stop "Missing logical partition: $p"
+            fi
+            capacity=$(getvar "partition-size:$p") || stop "Cannot check $p."
+            [[ "$capacity" =~ ^0[xX][0-9A-Fa-f]+$ ]] || stop "Invalid capacity for $p."
+            size=$(stat -c %s "images/$p.img")
+            (( size <= capacity )) || stop "$p exceeds its existing allocation."
+          done
+          echo "Experimental build. Requires compatible AVB settings and kernel EROFS support."
+          echo "Overwrite on ${ids[0]}: ${parts[*]}"
+          read -r -p 'Type FLASH to continue: ' answer
+          [[ "$answer" == FLASH ]] || exit 1
+          for p in "${parts[@]}"; do "${fb[@]}" flash "$p" "images/$p.img"; done
+          echo "Finished. Device remains in fastbootd."
+          FLASH
+          chmod +x flash.sh
+          bash -n flash.sh
+          sha256sum images/*.img > SHA256SUMS
+          mkdir -p ../../output
+          archive=../../output/HyperOS3-OS3.0.307.0-curtana-fastboot.zip
+          zip -0 "$archive" flash.sh SHA256SUMS images/*.img
+          unzip -tq "$archive"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HyperOS3-curtana-fastboot-${{ github.run_number }}
+          path: output/HyperOS3-OS3.0.307.0-curtana-fastboot.zip
+          compression-level: 0
+          if-no-files-found: error
