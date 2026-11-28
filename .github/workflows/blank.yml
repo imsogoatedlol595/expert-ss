@@ -21,7 +21,7 @@ jobs:
         shell: bash
     env:
       BASE: https://cdnorg.d.miui.com/V14.0.4.0.SJWMIXM/curtana_global_images_V14.0.4.0.SJWMIXM_20230516.0000.00_12.0_global_72c4e6fac8.tgz
-      DONOR: https://cdnorg.d.miui.com/V14.0.6.0.UMCMIXM/fuxi_global_images_V14.0.6.0.UMCMIXM.debug_20231022.0000.00_14.0_global_077de19ad5.tgz
+      DONOR: https://cdnorg.d.miui.com/V14.0.32.0.TMCCNXM/fuxi_images_V14.0.32.0.TMCCNXM_20260730.0000.00_13.0_cn_a6f886b8f5.tgz
       SF: https://downloads.sourceforge.net/project/origin-oem-ports/portingessential
       BOOT: ${{ inputs.boot_url }}
       DTBO: ${{ inputs.dtbo_url }}
