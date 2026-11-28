@@ -5,11 +5,9 @@ on:
       boot_url:
         description: 'Optional Nezuko boot.img URL for Curtana'
         type: string
-        default: "https://cdn.discordapp.com/attachments/1571521346968485969/1576154698849718392/boot.img?ex=6b0be3f3&is=6b0a9273&hm=3ee602cec47b564112ae3b8e7e8e0d52c798fa91dfb1e1b679ed157591ffb6b9&"
       dtbo_url:
         description: 'Matching DTBO URL (or commit dtbo.img at repository root)'
         type: string
-        default: "https://cdn.discordapp.com/attachments/1571521346968485969/1576154982242062606/dtbo.img?ex=6b0be437&is=6b0a92b7&hm=df2f327796278702e9af59d65e19a5de37d80926e7729824b56abe208b37c842&"
 
 permissions:
   contents: read
