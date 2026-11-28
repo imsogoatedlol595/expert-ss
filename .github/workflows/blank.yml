@@ -232,6 +232,25 @@ jobs:
               FacebookInstaller FacebookServices AmazonShopping AmazonPrimeVideo
               AmazonMusic Spotify TikTok Booking LinkedIn WPSOffice
           """.lower().split())
+          if partition == "product":
+              # Run #11 donor paths. Keep the directory metadata for data-app.
+              targets = ["app/MiGameService_8550", "priv-app/MiuiExtraPhoto",
+                         "app/VoiceAssistAndroidT", "priv-app/MIUIBrowser",
+                         "app/HybridPlatform", "app/AiAsstVision_8550"]
+              preload = root / "data-app"
+              if preload.is_dir() and not preload.is_symlink():
+                  targets.extend(str(item.relative_to(root)) for item in preload.iterdir())
+              for rel in targets:
+                  target = root / rel
+                  if target.parent.resolve() != root.resolve().joinpath(*Path(rel).parts[:-1]):
+                      raise SystemExit(f"Unexpected linked parent: {rel}")
+                  if target.is_symlink() or target.is_file():
+                      target.unlink()
+                  elif target.is_dir():
+                      shutil.rmtree(target)
+                  else:
+                      continue
+                  print(f"Removed donor preload product/{rel}")
           freed = 0
           removed = 0
           for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
