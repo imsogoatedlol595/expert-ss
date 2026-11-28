@@ -32,26 +32,35 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           sudo apt-get update -qq
-          sudo apt-get install -y android-sdk-libsparse-utils binutils erofs-utils zip
+          sudo apt-get install -y aria2 android-sdk-libsparse-utils binutils erofs-utils zip
+          cat > "$RUNNER_TEMP/fetch" <<'FETCH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ "$1" == https://* ]] || { echo "Expected an HTTPS download URL" >&2; exit 1; }
+          exec aria2c --no-conf --continue=true --auto-file-renaming=false \
+            --max-connection-per-server=8 --split=8 --min-split-size=4M \
+            --connect-timeout=15 --timeout=30 --max-tries=5 --retry-wait=5 \
+            --dir="$(dirname -- "$2")" --out="$(basename -- "$2")" -- "$1"
+          FETCH
+          chmod +x "$RUNNER_TEMP/fetch"
           mkdir -p work/{donor,base,mnt,patch/system_ext/{apex,etc/init},package/images}
 
       - name: Assemble porting files and optional kernel
         working-directory: work
         run: |
-          fetch() { curl -fL --retry 4 --proto '=https' --proto-redir '=https' "$1" -o "$2"; }
           for version in 30 31 32 33 34; do
             name=com.android.vndk.v$version.apex
-            fetch "$SF/apex/$name" "patch/system_ext/apex/$name"
+            "$RUNNER_TEMP/fetch" "$SF/apex/$name" "patch/system_ext/apex/$name"
             unzip -tq "patch/system_ext/apex/$name"
             unzip -Z1 "patch/system_ext/apex/$name" > entries.txt
             grep -Fxq apex_payload.img entries.txt
           done
-          fetch "$SF/init.gsi.rc" patch/system_ext/etc/init/init.gsi.rc
+          "$RUNNER_TEMP/fetch" "$SF/init.gsi.rc" patch/system_ext/etc/init/init.gsi.rc
           grep -Eq '^[[:space:]]*(on|service|import)[[:space:]]+' patch/system_ext/etc/init/init.gsi.rc
           if [[ -n "$BOOT" ]]; then
-            fetch "$BOOT" package/images/boot.img
+            "$RUNNER_TEMP/fetch" "$BOOT" package/images/boot.img
             if [[ -n "$DTBO" ]]; then
-              fetch "$DTBO" package/images/dtbo.img
+              "$RUNNER_TEMP/fetch" "$DTBO" package/images/dtbo.img
             else
               cp ../dtbo.img package/images/
             fi
@@ -65,7 +74,7 @@ jobs:
       - name: Extract Curtana fastboot super image
         working-directory: work
         run: |
-          curl -fL --retry 4 "$BASE" -o stock.tgz
+          "$RUNNER_TEMP/fetch" "$BASE" stock.tgz
           tar -xOzf stock.tgz --wildcards '*/images/super.img' > stock-super.img
           test -s stock-super.img
           rm stock.tgz
@@ -92,7 +101,7 @@ jobs:
       - name: Extract Fuxi donor partitions
         working-directory: work
         run: |
-          curl -fL --retry 4 "$DONOR" -o donor.tgz
+          "$RUNNER_TEMP/fetch" "$DONOR" donor.tgz
           tar -xOzf donor.tgz --wildcards '*/images/super.img' > donor-super.img
           test -s donor-super.img
           rm donor.tgz
