@@ -55,8 +55,26 @@ jobs:
             unzip -Z1 "patch/system_ext/apex/$name" > entries.txt
             grep -Fxq apex_payload.img entries.txt
           done
-          "$RUNNER_TEMP/fetch" "$SF/init.gsi.rc" patch/system_ext/etc/init/init.gsi.rc
-          grep -Eq '^[[:space:]]*(on|service|import)[[:space:]]+' patch/system_ext/etc/init/init.gsi.rc
+          rc=patch/system_ext/etc/init/init.gsi.rc
+          candidate="$rc.download"
+          for url in "$SF/init.gsi.rc" "https://sourceforge.net/projects/origin-oem-ports/files/portingessential/init.gsi.rc/download"; do
+            rm -f "$candidate" "$candidate.aria2"
+            if "$RUNNER_TEMP/fetch" "$url" "$candidate"; then
+              # Strip an optional UTF-8 BOM and Windows line endings.
+              LC_ALL=C sed -i '1s/^\xEF\xBB\xBF//;s/\r$//' "$candidate"
+              if ! grep -Eiq '<(!doctype[[:space:]]+html|html)([[:space:]>]|$)' "$candidate" &&
+                 grep -Eq '^[[:space:]]*(on|service|import)[[:space:]]+[^[:space:]]' "$candidate"; then
+                mv "$candidate" "$rc"
+                break
+              fi
+              echo "::warning::Downloaded init.gsi.rc failed the Android init directive check ($(wc -c < "$candidate") bytes)."
+            fi
+          done
+          rm -f "$candidate" "$candidate.aria2"
+          if [[ ! -s "$rc" ]]; then
+            echo "::error::Neither SourceForge URL supplied a usable init.gsi.rc. Check the upstream file."
+            exit 1
+          fi
           if [[ -n "$BOOT" ]]; then
             "$RUNNER_TEMP/fetch" "$BOOT" package/images/boot.img
             if [[ -n "$DTBO" ]]; then
