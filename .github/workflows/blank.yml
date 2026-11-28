@@ -209,6 +209,59 @@ jobs:
                 cat props.tmp > "$prop"
               done < <(find tree -type f \( -name build.prop -o -name product_build.prop \) -print0)
             fi
+            if [[ "$p" == system || "$p" == product || "$p" == system_ext ]]; then
+              python3 - "$root" "$p" <<'DEBLOAT'
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          partition = sys.argv[2]
+          # Exact APK filenames or app directory names, without .apk (case-insensitive).
+          removable = set("""
+              Chrome Chrome64 YouTube YouTubeMusic YouTubeMusicPrebuilt Maps MapsCore
+              Gmail2 Gmail Drive GoogleDrive Photos Videos GoogleTV Duo Meet
+              Podcasts GooglePodcasts GoogleNews Newsstand Books PlayBooks Music2
+              MiBrowserGlobal MiBrowser MiVideo MiVideoGlobal MiMusic MiMusicGlobal
+              MiRemote MiRemoteController MiCommunity MiCommunityGlobal MiForum
+              MiCredit MiPay MiShop MiStore MiStoreGlobal XiaomiStore
+              MiuiBugReport MiFeedback Feedback MiAnalytics AnalyticsCore MSA-Global
+              MsaGlobal GetApps MiPicks MiWallpaperCarousel WallpaperCarousel
+              Netflix NetflixStub Netflix_Stub Facebook FacebookAppManager
+              FacebookInstaller FacebookServices AmazonShopping AmazonPrimeVideo
+              AmazonMusic Spotify TikTok Booking LinkedIn WPSOffice
+          """.lower().split())
+          freed = 0
+          removed = 0
+          for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+              here = Path(current)
+              relative = here.relative_to(root)
+              dirs[:] = sorted(d for d in dirs if not (here / d).is_symlink())
+              if not set(relative.parts).intersection({"app", "priv-app", "data-app", "cust", "preinstall", "preload"}):
+                  continue
+              apks = [here / f for f in files if f.lower().endswith(".apk") and not (here / f).is_symlink()]
+              # Remove the complete package directory only if it contains this app and its splits.
+              matches = [a for a in apks if a.stem.lower() in removable]
+              standalone = relative.name.lower() in removable and apks and all(
+                  a in matches or a.stem.lower() == "base" or a.name.lower().startswith("split") for a in apks)
+              if standalone:
+                  size = sum(f.stat().st_size for f in here.rglob("*") if not f.is_symlink() and f.is_file())
+                  shutil.rmtree(here)
+                  dirs.clear()
+                  print(f"Removed {partition}/{relative} ({size:,} bytes)")
+                  freed += size
+                  removed += 1
+              else:
+                  for apk in matches:
+                      size = apk.stat().st_size
+                      apk.unlink()
+                      print(f"Removed {partition}/{apk.relative_to(root)} ({size:,} bytes)")
+                      freed += size
+                      removed += 1
+          print(f"{partition}: removed {removed} entries, {freed:,} apparent bytes before ext4 packing")
+          DEBLOAT
+            fi
             image="package/images/$p.img"
             # A sparse host file gives mkfs room for metadata. Minimize it before lpmake.
             kib=$(du -sk --apparent-size tree | cut -f1)
@@ -222,7 +275,25 @@ jobs:
             e2fsck -fn "$image"
             test "$(blkid -p -s TYPE -o value "$image")" = ext4
             mkdir -p mnt/verify
+            mount -o rw,loop "$image" mnt/verify
+            # mke2fs creates inode 2 separately from the directory contents.
+            chown --reference=tree mnt/verify
+            chmod --reference=tree mnt/verify
+            python3 - <<'ROOTATTR'
+          import os
+          for key in ("security.selinux", "security.capability"):
+              if key in os.listxattr("tree"):
+                  os.setxattr("mnt/verify", key, os.getxattr("tree", key))
+              elif key in os.listxattr("mnt/verify"):
+                  os.removexattr("mnt/verify", key)
+          ROOTATTR
+            umount mnt/verify
+            e2fsck -fn "$image"
             mount -o ro,loop "$image" mnt/verify
+            if [[ "$p" == product ]]; then
+              echo "Largest product directories (bytes):"
+              du -B1 --max-depth=2 tree | sort -nr | sed -n '1,25p'
+            fi
             python3 - "$source" tree mnt/verify <<'PYATTR'
           import os, sys
           from pathlib import Path
@@ -239,7 +310,7 @@ jobs:
                   sys.exit(f"SELinux label lost during staging: {rel}")
               actual = rebuilt / rel
               if attrs(actual) != expected or (path.lstat().st_mode, path.lstat().st_uid, path.lstat().st_gid) != (actual.lstat().st_mode, actual.lstat().st_uid, actual.lstat().st_gid):
-                  sys.exit(f"ext4 metadata mismatch: {rel}")
+                  sys.exit(f"ext4 metadata mismatch: {rel}; staged={path.lstat()} {expected!r}; rebuilt={actual.lstat()} {attrs(actual)!r}")
           PYATTR
             umount mnt/verify
             rm -rf tree
