@@ -48,7 +48,8 @@ jobs:
       - name: Assemble porting files and optional kernel
         working-directory: work
         run: |
-          for version in 30 31 32 33 34; do
+          # The pinned Fuxi donor already supplies v33 as com.android.vndk.current.
+          for version in 30 31 32 34; do
             name=com.android.vndk.v$version.apex
             "$RUNNER_TEMP/fetch" "$SF/apex/$name" "patch/system_ext/apex/$name"
             unzip -tq "patch/system_ext/apex/$name"
@@ -368,70 +369,113 @@ jobs:
           "$RUNNER_TEMP/lpmake" "${args[@]}" --output super.img
           test "$(stat -c %s super.img)" = "$capacity"
           rm images/{system,vendor,product,system_ext,mi_ext}.img
-          meta=META-INF/com/google/android
-          mkdir -p "$meta" ../../output
-          cat > "$meta/update-binary" <<'INSTALL'
-          #!/sbin/sh
+          mkdir -p ../../output
+          files=(super.img)
+          if [[ -f images/boot.img ]]; then files+=(images/dtbo.img images/boot.img); fi
+          archive=../../output/Curtana-ext4-sideload.zip
+          python3 - "$archive" "${files[@]}" <<'PACK'
+          import gzip
+          import hashlib
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          META = "META-INF/com/google/android/"
+          BLOCK = 4096
+          CHUNK = 32 * 1024 * 1024
+          INSTALL = r'''#!/sbin/sh
           set -eu
+          set -o pipefail
           out=/proc/self/fd/$2
           zip=$3
           say() { printf 'ui_print %s\nui_print\n' "$*" > "$out"; }
           die() { say "$*"; exit 1; }
-          [ "$(getprop ro.product.device)" = curtana ] || die "Requires a Curtana-specific recovery."
-          set -o pipefail || die "Recovery requires pipefail."
+          [ "$(getprop ro.product.device)" = curtana ] || die "Curtana recovery required."
           tmp=$(mktemp -d /tmp/curtana.XXXXXX)
           trap 'rm -rf "$tmp"' EXIT
-          meta=META-INF/com/google/android
-          unzip -p "$zip" "$meta/updater-script" > "$tmp/script"
-          unzip -p "$zip" "$meta/images.sha256" > "$tmp/hashes"
-          while read -r op img part extra; do
-            case "$op" in '#'*) continue;; esac
-            case "$op:$img:$part:$extra" in flash_raw:super.img:super:|flash_raw:boot.img:boot:|flash_raw:dtbo.img:dtbo:) ;; *) die "Invalid installer command.";; esac
+          cat > "$tmp/chunks" <<'CHUNKS'
+          @CHUNKS@
+          CHUNKS
+          cat > "$tmp/images" <<'IMAGES'
+          @IMAGES@
+          IMAGES
+          stream() {
+            while read -r name offset blocks; do
+              [ "$name" = "$1" ] || continue
+              dd if="$zip" bs=4096 skip="$offset" count="$blocks" 2>/dev/null | gzip -dc || return 1
+            done < "$tmp/chunks"
+          }
+          while read -r part size expected; do
             node=/dev/block/by-name/$part
-            [ -b "$node" ] || die "Missing $part."
+            [ -b "$node" ] || die "Missing $part"
             dev=$(basename "$(readlink -f "$node")")
             sys=/sys/class/block/$dev
-            [ -d "$sys/holders" ] || die "Cannot inspect $part."
-            for holder in "$sys"/holders/*; do [ ! -e "$holder" ] || die "$part has active mappings. Stopping before flash."; done
+            [ -d "$sys/holders" ] || die "Cannot inspect $part"
+            for h in "$sys"/holders/*; do [ ! -e "$h" ] || die "$part has active mappings"; done
             id=$(cat "$sys/dev")
-            if awk -v id="$id" '$3==id {found=1} END {exit !found}' /proc/self/mountinfo; then die "$part is mounted."; fi
-            [ "$(blockdev --getro "$node")" = 0 ] || die "$part is read-only."
-            size=$(awk -v n="$img" '$1==n {print $2}' "$tmp/hashes")
+            if awk -v id="$id" '$3==id {found=1} END {exit !found}' /proc/self/mountinfo; then die "$part is mounted"; fi
+            [ "$(blockdev --getro "$node")" = 0 ] || die "$part is read-only"
             capacity=$(blockdev --getsize64 "$node")
-            [ "$size" -gt 0 ] && [ "$size" -le "$capacity" ] || die "$img does not fit."
-            if [ "$part" = super ]; then [ "$size" = "$capacity" ] || die "Super geometry mismatch."; fi
-            say "Checking $img"
-            actual_size=$(unzip -p "$zip" "$img" | wc -c) || die "Cannot read $img."
-            [ "$actual_size" -eq "$size" ] || die "$img length mismatch."
-            digest=$(unzip -p "$zip" "$img" | sha256sum) || die "Cannot verify $img."
-            [ "${digest%% *}" = "$(awk -v n="$img" '$1==n {print $3}' "$tmp/hashes")" ] || die "$img checksum mismatch."
-            echo "$img $node" >> "$tmp/targets"
-          done < "$tmp/script"
-          grep -q "^super.img " "$tmp/targets" || die "Incomplete installer."
-          while read -r img node; do
-            say "Writing $img"
-            unzip -p "$zip" "$img" | dd of="$node" bs=1048576 || die "Write failed: $img"
-          done < "$tmp/targets"
+            awk -v s="$size" -v c="$capacity" 'BEGIN {exit !(s+0>0 && s+0<=c+0)}' || die "$part does not fit"
+            if [ "$part" = super ]; then [ "$size" = "$capacity" ] || die "super size mismatch"; fi
+            say "Checking $part"
+            digest=$(stream "$part" | sha256sum) || die "Cannot read $part over sideload"
+            [ "${digest%% *}" = "$expected" ] || die "$part checksum mismatch"
+          done < "$tmp/images"
+          while read -r part size expected; do
+            say "Writing $part"
+            stream "$part" | dd of="/dev/block/by-name/$part" bs=1048576 || die "Write failed: $part"
+          done < "$tmp/images"
           sync
-          say "Finished."
-          INSTALL
-          chmod +x "$meta/update-binary"
-          files=(super.img)
-          if [[ -f images/boot.img ]]; then
-            mv images/{boot,dtbo}.img .
-            files+=(dtbo.img boot.img)
-          fi
-          for img in "${files[@]}"; do
-            printf 'flash_raw %s %s\n' "$img" "${img%.img}" >> "$meta/updater-script"
-            digest=$(sha256sum "$img")
-            printf '%s %s %s\n' "$img" "$(stat -c %s "$img")" "${digest%% *}" >> "$meta/images.sha256"
-          done
-          zip -1 ../../output/Curtana-ext4-OrangeFox.zip "$meta/"* "${files[@]}"
-          unzip -tq ../../output/Curtana-ext4-OrangeFox.zip
+          say "Finished writing images."
+          '''
+
+
+          with zipfile.ZipFile(sys.argv[1], "x") as new:
+              chunks, images = [], []
+              for filename in sys.argv[2:]:
+                  path = Path(filename)
+                  name = path.name
+                  size = path.stat().st_size
+                  part = name[:-4]
+                  print("Packing", name, flush=True)
+                  digest = hashlib.sha256()
+                  with path.open("rb") as f:
+                      while data := f.read(CHUNK):
+                          digest.update(data)
+                          member = "chunks/%04d.gz" % len(chunks)
+                          compressed = bytearray(gzip.compress(data, compresslevel=1, mtime=0))
+                          # An optional gzip comment pads this member to full recovery read blocks.
+                          pad = -len(compressed) % BLOCK
+                          if pad:
+                              compressed[3] |= 16
+                              compressed[10:10] = b"x" * (pad - 1) + b"\0"
+                          info = zipfile.ZipInfo(member)
+                          start = new.fp.tell()
+                          extra = -(start + 30 + len(member)) % BLOCK
+                          if extra:
+                              if extra < 4:
+                                  extra += BLOCK
+                              info.extra = b"\xfe\xca" + (extra - 4).to_bytes(2, "little") + bytes(extra - 4)
+                          new.writestr(info, compressed)
+                          offset = new.fp.tell() - len(compressed)
+                          if offset % BLOCK:
+                              raise ValueError("Unaligned chunk")
+                          chunks.append(f"{part} {offset // BLOCK} {len(compressed) // BLOCK}")
+                  images.append(f"{part} {size} {digest.hexdigest()}")
+              installer = INSTALL.replace("@CHUNKS@", "\n".join(chunks)).replace("@IMAGES@", "\n".join(images))
+              entry = zipfile.ZipInfo(META + "update-binary")
+              entry.external_attr = 0o100755 << 16
+              new.writestr(entry, installer)
+              new.writestr(META + "updater-script", "# Installer is implemented in update-binary.\n")
+
+
+          PACK
+          unzip -tq "$archive"
 
       - uses: actions/upload-artifact@v4
         with:
           name: Curtana-ext4-OrangeFox
-          path: output/Curtana-ext4-OrangeFox.zip
+          path: output/Curtana-ext4-sideload.zip
           compression-level: 0
           if-no-files-found: error
